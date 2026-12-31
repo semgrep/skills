@@ -11,16 +11,23 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+
 jobs:
-  release:
-    name: Create Release
+  build:
+    name: Build packages
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
@@ -31,8 +38,7 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '20'
-          cache: 'pnpm'
-          cache-dependency-path: packages/skill-build/pnpm-lock.yaml
+          package-manager-cache: false
 
       - name: Install dependencies
         run: make install
@@ -40,23 +46,32 @@ jobs:
       - name: Build release
         run: make release
 
-      - name: Get version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "version=$INPUT_VERSION" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
+      - name: Upload release packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: skill-packages
+          path: skills/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Keep the write token off the runner that executes repository code.
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the release and upload its assets.
+
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: skill-packages
+          path: skills
 
       - name: Generate release notes
-        id: notes
         run: |
           {
-            echo "notes<<EOF"
             echo "## Skills Included"
             echo ""
             for zip in skills/*.zip; do
@@ -76,17 +91,76 @@ jobs:
             echo "# Download and extract the skill you want"
             echo "cp -r skills/{skill-name} ~/.claude/skills/"
             echo "\`\`\`"
-            echo "EOF"
-          } >> $GITHUB_OUTPUT
+          } > release-notes.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ steps.version.outputs.version }}
-          name: Release ${{ steps.version.outputs.version }}
-          body: ${{ steps.notes.outputs.notes }}
-          files: skills/*.zip
-          draft: false
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+      - name: Publish GitHub release
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Manual releases must run from main"
+            exit 1
+          fi
+          if [[ "$VERSION" != v* ]]; then
+            echo "::error::Release tags must start with v"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=true
+          fi
+
+          # Look up both the exact tag and any draft. An API failure must stop the run.
+          state=$(gh api graphql -F owner='{owner}' -F name='{repo}' \
+            -f ref="refs/tags/$VERSION" -f version="$VERSION" -f query='
+              query($owner: String!, $name: String!, $ref: String!, $version: String!) {
+                repository(owner: $owner, name: $name) {
+                  ref(qualifiedName: $ref) { target { oid ... on Tag { target { oid } } } }
+                  release(tagName: $version) { databaseId }
+                }
+              }' --jq '.data.repository')
+          jq -e 'has("ref") and has("release")' <<< "$state" >/dev/null
+          tag_sha=$(jq -r '.ref.target | .target.oid // .oid // empty' <<< "$state")
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]] ||
+             [[ "$GITHUB_EVENT_NAME" == push && -z "$tag_sha" ]]; then
+            echo "::error::Release tag does not match the build commit"
+            exit 1
+          fi
+
+          release_id=$(jq -r '.release.databaseId // empty' <<< "$state")
+          options=(--title "Release $VERSION" --notes-file release-notes.md --prerelease="$prerelease")
+          if [[ -z "$release_id" ]]; then
+            gh release create "$VERSION" skills/*.zip --target "$GITHUB_SHA" "${options[@]}"
+            exit 0
+          fi
+
+          release=$(gh api "repos/$GH_REPO/releases/$release_id")
+          jq -e --arg tag "$VERSION" '.tag_name == $tag' <<< "$release" >/dev/null
+          if [[ $(jq -r '.draft' <<< "$release") == true ]]; then
+            # Never publish a human draft or carry unrelated assets into a retry.
+            packages=(skills/*.zip)
+            if ! jq -e --arg sha "$GITHUB_SHA" '
+              .target_commitish == $sha and .author.login == "github-actions[bot]" and
+              ([.assets[].name] - $ARGS.positional | length == 0)
+            ' --args "${packages[@]##*/}" <<< "$release" >/dev/null; then
+              echo "::error::Existing draft does not match this workflow build"
+              exit 1
+            fi
+            gh release upload "$VERSION" skills/*.zip --clobber
+            gh release edit "$VERSION" --draft=false "${options[@]}"
+          else
+            # Fill gaps on a retry without replacing published assets.
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || exit 1
+            for zip in skills/*.zip; do
+              asset=$(jq -c --arg name "${zip##*/}" '.assets[] | select(.name == $name)' <<< "$release")
+              if [[ -z "$asset" ]]; then
+                gh release upload "$VERSION" "$zip"
+              elif ! jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
+                echo "::error::Incomplete release asset. Inspect the existing upload before retrying."
+                exit 1
+              fi
+            done
+          fi

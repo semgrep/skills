@@ -14,12 +14,12 @@ install:
 # Validate all skills with rules directories
 validate:
 	@echo "Validating all skills..."
-	@for skill_dir in skills/*/; do \
+	@set -e; for skill_dir in skills/*/; do \
 		skill_name=$$(basename "$$skill_dir"); \
 		if [ -d "$$skill_dir/rules" ]; then \
 			echo ""; \
 			echo "Validating $$skill_name..."; \
-			cd packages/skill-build && pnpm validate "$$skill_name" && cd ../..; \
+			(cd packages/skill-build && pnpm validate "$$skill_name"); \
 		fi \
 	done
 	@echo ""
@@ -28,12 +28,12 @@ validate:
 # Build all skills with rules directories
 build:
 	@echo "Building all skills..."
-	@for skill_dir in skills/*/; do \
+	@set -e; for skill_dir in skills/*/; do \
 		skill_name=$$(basename "$$skill_dir"); \
 		if [ -d "$$skill_dir/rules" ]; then \
 			echo ""; \
 			echo "Building $$skill_name..."; \
-			cd packages/skill-build && pnpm build-agents "$$skill_name" && pnpm extract-tests "$$skill_name" && cd ../..; \
+			(cd packages/skill-build && pnpm build-agents "$$skill_name" && pnpm extract-tests "$$skill_name"); \
 		fi \
 	done
 	@echo ""
@@ -42,11 +42,11 @@ build:
 # Create zip files for all skills
 zip:
 	@echo "Creating zip packages for all skills..."
-	@for skill_dir in skills/*/; do \
+	@set -e; for skill_dir in skills/*/; do \
 		skill_name=$$(basename "$$skill_dir"); \
 		if [ -f "$$skill_dir/SKILL.md" ]; then \
 			echo "  Packaging $$skill_name..."; \
-			cd skills && rm -f "$$skill_name.zip" && zip -rq "$$skill_name.zip" "$$skill_name/" && cd ..; \
+			(cd skills && rm -f "$$skill_name.zip" && zip -rq "$$skill_name.zip" "$$skill_name/"); \
 			echo "  Created skills/$$skill_name.zip"; \
 		else \
 			echo "  Skipping $$skill_name (no SKILL.md)"; \

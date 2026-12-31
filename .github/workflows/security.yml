@@ -5,6 +5,7 @@ on:
     # Run weekly on Mondays at 9:00 UTC
     - cron: '0 9 * * 1'
   push:
+    branches: [main]
     paths:
       - '**/pnpm-lock.yaml'
       - '**/package.json'
@@ -12,7 +13,13 @@ on:
     paths:
       - '**/pnpm-lock.yaml'
       - '**/package.json'
-  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   audit:
@@ -22,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
@@ -32,24 +41,8 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '20'
-          cache: 'pnpm'
-          cache-dependency-path: packages/skill-build/pnpm-lock.yaml
-
-      - name: Install dependencies
-        run: make install
+          package-manager-cache: false
 
       - name: Run security audit
         working-directory: packages/skill-build
         run: pnpm audit --audit-level=moderate
-        continue-on-error: true
-
-      - name: Check for outdated dependencies
-        working-directory: packages/skill-build
-        run: |
-          echo "## Outdated Dependencies" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          pnpm outdated || true
-          pnpm outdated >> $GITHUB_STEP_SUMMARY 2>&1 || echo "All dependencies are up to date" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-
