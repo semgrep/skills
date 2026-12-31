@@ -93,11 +93,17 @@ jobs:
             echo "\`\`\`"
           } > release-notes.md
 
-      - name: Create GitHub Release
+      - name: Publish GitHub release
+        shell: bash
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Manual releases must run from main"
+            exit 1
+          fi
           if [[ "$VERSION" != v* ]]; then
             echo "::error::Release tags must start with v"
             exit 1
@@ -106,9 +112,55 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then
             prerelease=true
           fi
-          gh release create "$VERSION" skills/*.zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Release $VERSION" \
-            --notes-file release-notes.md \
-            --prerelease="$prerelease"
+
+          # Look up both the exact tag and any draft. An API failure must stop the run.
+          state=$(gh api graphql -F owner='{owner}' -F name='{repo}' \
+            -f ref="refs/tags/$VERSION" -f version="$VERSION" -f query='
+              query($owner: String!, $name: String!, $ref: String!, $version: String!) {
+                repository(owner: $owner, name: $name) {
+                  ref(qualifiedName: $ref) { target { oid ... on Tag { target { oid } } } }
+                  release(tagName: $version) { databaseId }
+                }
+              }' --jq '.data.repository')
+          jq -e 'has("ref") and has("release")' <<< "$state" >/dev/null
+          tag_sha=$(jq -r '.ref.target | .target.oid // .oid // empty' <<< "$state")
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]] ||
+             [[ "$GITHUB_EVENT_NAME" == push && -z "$tag_sha" ]]; then
+            echo "::error::Release tag does not match the build commit"
+            exit 1
+          fi
+
+          release_id=$(jq -r '.release.databaseId // empty' <<< "$state")
+          options=(--title "Release $VERSION" --notes-file release-notes.md --prerelease="$prerelease")
+          if [[ -z "$release_id" ]]; then
+            gh release create "$VERSION" skills/*.zip --target "$GITHUB_SHA" "${options[@]}"
+            exit 0
+          fi
+
+          release=$(gh api "repos/$GH_REPO/releases/$release_id")
+          jq -e --arg tag "$VERSION" '.tag_name == $tag' <<< "$release" >/dev/null
+          if [[ $(jq -r '.draft' <<< "$release") == true ]]; then
+            # Never publish a human draft or carry unrelated assets into a retry.
+            packages=(skills/*.zip)
+            if ! jq -e --arg sha "$GITHUB_SHA" '
+              .target_commitish == $sha and .author.login == "github-actions[bot]" and
+              ([.assets[].name] - $ARGS.positional | length == 0)
+            ' --args "${packages[@]##*/}" <<< "$release" >/dev/null; then
+              echo "::error::Existing draft does not match this workflow build"
+              exit 1
+            fi
+            gh release upload "$VERSION" skills/*.zip --clobber
+            gh release edit "$VERSION" --draft=false "${options[@]}"
+          else
+            # Fill gaps on a retry without replacing published assets.
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || exit 1
+            for zip in skills/*.zip; do
+              asset=$(jq -c --arg name "${zip##*/}" '.assets[] | select(.name == $name)' <<< "$release")
+              if [[ -z "$asset" ]]; then
+                gh release upload "$VERSION" "$zip"
+              elif ! jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
+                echo "::error::Incomplete release asset. Inspect the existing upload before retrying."
+                exit 1
+              fi
+            done
+          fi
